@@ -110,14 +110,69 @@ Environment variables (all optional):
   npm i -g @google/gemini-cli
   ```
 
-## Gemini usage estimation
+## Data collection methodology
 
-Since Gemini CLI doesn't expose a rate limit API like Codex, usage is **estimated** by counting tool calls in Claude Code transcript files against known free-tier limits:
+### Codex — Real-time rate limits via JSON-RPC
 
-- **Daily limit**: 1,500 RPD (Google AI free tier, Gemini 2.5 Pro)
-- **Monthly reset**: 1st of each month
+Codex CLI exposes an `app-server` that speaks JSON-RPC. The scanner:
 
-Timestamps are extracted from JSONL transcript entries when available, with file modification date as fallback.
+1. Spawns `codex app-server` as a child process
+2. Sends `initialize` (JSON-RPC id:0) to handshake
+3. Sends `account/rateLimits/read` (JSON-RPC id:1) to fetch live rate data
+4. Receives structured response with `primary` (5h window) and `secondary` (weekly window)
+5. Each window includes `usedPercent` and `windowDurationMins`
+6. Writes result to `~/.claude/hud/codex-usage.json` (cache TTL: 5 min)
+
+This gives **exact** real-time usage percentages — no estimation needed.
+
+```
+Codex app-server                    codex-scan.mjs
+      │                                  │
+      │◀──── initialize ────────────────│
+      │───── {capabilities} ──────────▶ │
+      │◀──── rateLimits/read ──────────│
+      │───── {primary, secondary} ───▶  │──▶ codex-usage.json
+```
+
+### Gemini — Estimated from transcript mining
+
+Gemini CLI has **no rate limit API**. Usage is estimated by scanning Claude Code transcripts:
+
+1. Walks all `.jsonl` files in `~/.claude/projects/` (conversation transcripts)
+2. For each file, regex-matches Gemini MCP tool calls: `"name":"mcp__*_g__ask_gemini"`
+3. For each match, extracts the timestamp from the same JSON line:
+   - Tries `"timestamp"`, `"created_at"`, `"ts"` fields
+   - Supports both ISO strings and epoch milliseconds
+   - Falls back to file modification date (`stat.mtime`) when no timestamp found
+4. Buckets each call into `today` / `this month` / `total`
+5. Calculates percentage against known free-tier limits:
+   - **Daily**: 1,500 RPD (Google AI free tier, Gemini 2.5 Pro)
+   - **Monthly**: 50,000 requests (configurable)
+6. Writes result to `~/.claude/hud/mcp-counts.json` (cache TTL: 2 min)
+
+```
+~/.claude/projects/**/*.jsonl
+      │
+      ├── session-abc.jsonl ──▶ regex match ──▶ extract timestamp ──▶ bucket
+      ├── session-def.jsonl ──▶ regex match ──▶ extract timestamp ──▶ bucket
+      └── ...                                                          │
+                                                                       ▼
+                                                              mcp-counts.json
+                                                              {codex:9, gemini:{today:3,month:8,total:8}, context7:39}
+```
+
+### Context7 — Cumulative transcript count
+
+Same transcript scan as Gemini, but only tracks total count (no rate limit to estimate against). Matches: `"name":"mcp__*context7*"`
+
+### Why background scanners?
+
+The HUD script runs on every Claude Code statusline refresh (frequently). Scanning transcripts or calling Codex API on each refresh would be too slow. Instead:
+
+- HUD reads from **cache files** (instant, <1ms)
+- When cache is stale, spawns scanner as a **detached background process**
+- Scanner runs, writes cache, exits — next HUD refresh picks up fresh data
+- No blocking, no latency impact on Claude Code
 
 ## File structure
 
