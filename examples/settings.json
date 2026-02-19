@@ -1,0 +1,5 @@
+{
+  "statusLine": {
+    "command": "node ~/.claude/mcp-hud/mcp-hud.mjs"
+  }
+}
